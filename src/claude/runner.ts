@@ -42,6 +42,40 @@ export interface RunResult {
 }
 
 /**
+ * Map a non-zero `claude` exit + its stderr into a user-meaningful message.
+ * Without this the bot only reported the bare exit code, which hid the real
+ * cause (usage limits, expired auth, etc.). stderr is sanitized downstream
+ * (sanitizeError strips /root paths + session UUIDs) before reaching Telegram.
+ */
+function classifyExit(code: number | null, stderr: string): string {
+  const s = stderr.toLowerCase();
+  if (/usage limit|rate limit|\b429\b|quota|exceeded|too many requests|over capacity|overloaded/.test(s)) {
+    return 'Claude usage limit reached — the 5-hour window is maxed out. It resets automatically; try again later.';
+  }
+  if (/unauthorized|authentication|\b401\b|invalid api key|oauth|credit balance|please run.*login|not logged in/.test(s)) {
+    return 'Claude auth problem on the server — the CLI login/token likely expired. Re-run `claude` login and restart the bot.';
+  }
+  if (s.includes('command not found') || s.includes('enoent') || s.includes('no such file')) {
+    return 'Claude CLI not found on the server (check the spawn path in runner.ts).';
+  }
+  const snippet = stderr.slice(0, 300).replace(/\s+/g, ' ').trim();
+  return snippet
+    ? `Claude exited ${code}: ${snippet}`
+    : `Claude process exited with code ${code} (no stderr — likely killed or out of memory).`;
+}
+
+/** Transient API/network hiccups worth a short automatic retry. Deliberately
+ *  excludes hard usage limits (429/quota) and the bot's own timeout — those
+ *  won't self-heal on a short backoff. */
+function isTransient(err: string): boolean {
+  return /overloaded|over capacity|\b529\b|\b503\b|\b502\b|bad gateway|temporarily unavailable|etimedout|econnreset|socket hang up|network error|fetch failed/i.test(err);
+}
+
+const TRANSIENT_MAX_RETRIES = 2;
+const TRANSIENT_BASE_DELAY_MS = 2_000;
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/**
  * Run claude -p for a topic message.
  *
  * - First message: creates session with --session-id + --append-system-prompt
@@ -188,12 +222,19 @@ export async function runClaude(
       stderr += chunk.toString();
     });
 
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       cleanup();
 
+      // Deliberate kill (user /stop or shutdown SIGTERM) — not an error worth surfacing.
+      if (signal === 'SIGTERM' && !resultError) {
+        resolve({ text: resultText || accumulated, sessionId: resultSessionId, error: null });
+        return;
+      }
+
       if (code !== 0 && !resultError) {
-        log.error(`Claude exited ${code} for topic ${topicConfig.name}`, stderr.slice(0, 500));
-        resultError = resultError || `Claude process exited with code ${code}`;
+        const trimmedErr = stderr.trim();
+        log.error(`Claude exited ${code} for topic ${topicConfig.name}`, trimmedErr.slice(0, 500));
+        resultError = classifyExit(code, trimmedErr);
       }
 
       // Use accumulated text if result event wasn't received
@@ -253,6 +294,15 @@ export async function runClaudeWithRetry(
   )) {
     log.warn(`Session error for topic ${topicConfig.name}, resetting and retrying...`);
     reset(topicId);
+    result = await runClaude(topicId, topicConfig, userMessage, attachments, onDelta, onToolUse, systemPromptOverride, onThinking, isGroupChat);
+  }
+
+  // Transient API/network blip (overload, 5xx, dropped connection) — short
+  // exponential backoff, a couple of silent retries before bothering the user.
+  for (let attempt = 1; attempt <= TRANSIENT_MAX_RETRIES && result.error && isTransient(result.error); attempt++) {
+    const delayMs = TRANSIENT_BASE_DELAY_MS * attempt;
+    log.warn(`Transient error for topic ${topicConfig.name} (attempt ${attempt}/${TRANSIENT_MAX_RETRIES}), retrying in ${delayMs}ms: ${result.error.slice(0, 120)}`);
+    await sleep(delayMs);
     result = await runClaude(topicId, topicConfig, userMessage, attachments, onDelta, onToolUse, systemPromptOverride, onThinking, isGroupChat);
   }
 
